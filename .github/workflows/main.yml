@@ -1,10 +1,12 @@
 name: Build Geode Mod
+
 on: [push, workflow_dispatch]
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: geode-sdk/build-geode-mod@main
+      - uses: geode-sdk/build-geode-mod@v2
         with:
-          geode: v4.0.0
+          cli: v3.1.0
