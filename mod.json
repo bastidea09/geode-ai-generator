@@ -7,14 +7,19 @@
   },
   "id": "you.gd-ai-generator",
   "name": "GD AI Generator",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "developer": "You",
-  "description": "Génère des niveaux complexes par segments thématiques",
+  "description": "Générateur de niveaux Geometry Dash avec apprentissage automatique.",
+  "resources": {
+    "sprites": [
+      "resources/logo.png"
+    ]
+  },
   "settings": {
     "sections": {
       "type": "int",
       "name": "Nombre de sections",
-      "description": "Combien de sections thématiques générer",
+      "description": "Nombre de sections générées.",
       "default": 6,
       "min": 2,
       "max": 15
