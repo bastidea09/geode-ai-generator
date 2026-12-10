@@ -168,7 +168,7 @@ struct LearningStore {
         totalObjects = j["totalObjects"].asInt().unwrapOr(0);
 
         if (j.contains("ngrams") && j["ngrams"].isObject()) {
-            for (auto& [k,v] : j["ngrams"].asObject().unwrap())
+            for (auto const& [k,v] : j["ngrams"])
                 globalNgrams[k] = (uint32_t)v.asInt().unwrapOr(0);
         }
         log::info("[Store] loaded {} levels, {} ngrams", totalLevels, globalNgrams.size());
@@ -848,7 +848,7 @@ static std::string analysisReport(){
 }
 
 // -------------------- Settings Popup --------------------
-class GenSettingsPopup : public geode::Popup<std::function<void(GenSettings)>> {
+class GenSettingsPopup : public geode::Popup {
 protected:
     GenSettings m_cfg;
     std::function<void(GenSettings)> m_callback;
@@ -858,7 +858,8 @@ protected:
     Slider* m_densSlider = nullptr;
     Slider* m_syncSlider = nullptr;
 
-    bool setup(std::function<void(GenSettings)> cb) override {
+    bool init(std::function<void(GenSettings)> cb) {
+        if (!geode::Popup::init(340.f, 280.f)) return false;
         m_callback = std::move(cb);
         this->setTitle("Smart Generate V2");
 
@@ -1001,7 +1002,7 @@ protected:
 public:
     static GenSettingsPopup* create(std::function<void(GenSettings)> cb) {
         auto* ret = new GenSettingsPopup();
-        if (ret && ret->initAnchored(340.f, 280.f, std::move(cb), "GJ_square01.png")) {
+        if (ret && ret->init(std::move(cb))) {
             ret->autorelease();
             return ret;
         }
