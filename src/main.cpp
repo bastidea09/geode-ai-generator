@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/CreatorLayer.hpp>
@@ -1271,7 +1272,29 @@ struct TimingAttempt {
     float progressX = 0.f;
 };
 
+// Une fenêtre FWC est une plage de frames observées pour une même zone X.
+// Elle est construite à partir de clics réellement observés pendant les essais.
+struct FWCWindow {
+    int minFrame = 0;
+    int maxFrame = 0;
+    int samples = 0;
+    int usefulSamples = 0;
+};
+
+struct ClickRecord {
+    int frame = -1;
+    float x = 0.f;
+};
+
 static std::vector<TimingAttempt> g_attempts;
+static std::vector<ClickRecord> g_clickHistory;
+static std::map<int,FWCWindow> g_fwcWindows;
+static std::vector<int> g_pathPlan;
+static size_t g_pathIndex = 0;
+static int g_pathfinderAttempt = 0;
+static bool g_pathfinderRunning = false;
+static bool g_autoInput = false;
+static bool g_autoRelease = false;
 static std::vector<float> g_syncScores;
 static std::vector<float> g_clickTimes;
 static std::vector<float> g_audioPeaks;
@@ -1409,26 +1432,125 @@ static void finishAttempt() {
     g_lastPeak = -10.f;
 }
 
-static void saveAttempt(int df,float x) {
-    if (!g_clickRec || g_lastClickFrame<0)
+static int fwcBucket(float x) {
+    // Regroupement spatial de 60 unités : suffisamment fin pour distinguer
+    // plusieurs obstacles, sans prétendre identifier chaque objet du niveau.
+    return (int)std::floor(std::max(0.f,x)/60.f);
+}
+
+static void rebuildFWC() {
+    g_fwcWindows.clear();
+
+    for (auto const& a : g_attempts) {
+        if (a.clickFrame < 0)
+            continue;
+
+        int key = fwcBucket(a.progressX);
+        auto& w = g_fwcWindows[key];
+
+        ++w.samples;
+        if (a.survival >= 3) {
+            if (w.usefulSamples == 0) {
+                w.minFrame = a.clickFrame;
+                w.maxFrame = a.clickFrame;
+            }
+            else {
+                w.minFrame = std::min(w.minFrame,a.clickFrame);
+                w.maxFrame = std::max(w.maxFrame,a.clickFrame);
+            }
+            ++w.usefulSamples;
+        }
+    }
+}
+
+static void saveAttempt(int df,float finalX) {
+    if (g_clickHistory.empty())
         return;
 
-    TimingAttempt a{
-        g_lastClickFrame,
-        df,
-        std::max(0,df-g_lastClickFrame),
-        x
-    };
+    for (auto const& click : g_clickHistory) {
+        int survival = std::max(0,df-click.frame);
+        TimingAttempt a{
+            click.frame,
+            df,
+            survival,
+            click.x > 0.f ? click.x : finalX
+        };
+        g_attempts.push_back(a);
 
-    g_attempts.push_back(a);
+        if (a.survival > g_bestSurvival)
+            g_bestSurvival = a.survival;
 
-    if (a.survival>g_bestSurvival)
-        g_bestSurvival = a.survival;
-
-    if (a.progressX>g_bestX) {
-        g_bestX = a.progressX;
-        g_bestClickFrame = a.clickFrame;
+        if (a.progressX > g_bestX) {
+            g_bestX = a.progressX;
+            g_bestClickFrame = a.clickFrame;
+        }
     }
+
+    g_clickHistory.clear();
+    rebuildFWC();
+}
+
+static void buildPathfinderPlan() {
+    g_pathPlan.clear();
+    g_pathIndex = 0;
+
+    for (auto const& [bucket,w] : g_fwcWindows) {
+        if (w.usefulSamples < 2)
+            continue;
+
+        int width = std::max(0,w.maxFrame-w.minFrame);
+        int candidate = w.minFrame;
+
+        // Le Pathfinder explore progressivement les frames observées dans
+        // la fenêtre FWC, au lieu de choisir arbitrairement une frame.
+        if (width > 0)
+            candidate += g_pathfinderAttempt % (width+1);
+
+        if (g_pathPlan.empty() || candidate > g_pathPlan.back())
+            g_pathPlan.push_back(candidate);
+    }
+}
+
+static std::string fwcReport() {
+    rebuildFWC();
+    if (g_fwcWindows.empty()) {
+        return "Pas encore assez de données. Joue plusieurs essais et effectue des clics aux endroits à analyser.\n\nLe FWC mesure les plages observées ; il ne choisit pas le meilleur timing.";
+    }
+
+    bool hasUseful = false;
+    for (auto const& [bucket,w] : g_fwcWindows)
+        if (w.usefulSamples > 0) hasUseful = true;
+    if (!hasUseful)
+        return "Des clics ont été enregistrés, mais aucune fenêtre exploitable n'a encore été mesurée. Il faut répéter les essais et survivre au moins 3 frames après certains clics.";
+
+    std::string out = "Fenêtres FWC observées\n\n";
+    int shown = 0;
+    for (auto const& [bucket,w] : g_fwcWindows) {
+        if (w.usefulSamples == 0)
+            continue;
+        if (shown++ >= 12) {
+            out += "...\n";
+            break;
+        }
+        out += fmt::format(
+            "Zone X {} : {}–{} frames (largeur {}, {} essais, {} avec survie ≥3f)\n",
+            bucket*60, w.minFrame, w.maxFrame,
+            w.maxFrame-w.minFrame+1, w.samples, w.usefulSamples
+        );
+    }
+    out += "\nLes fenêtres sont empiriques : elles deviennent plus fiables avec des essais répétés.";
+    return out;
+}
+
+static std::string pathfinderReport() {
+    buildPathfinderPlan();
+    return fmt::format(
+        "Pathfinder : {}\nEssais de recherche : {}\nFenêtres FWC disponibles : {}\nClics programmés : {}\n\nLe parcours sera testé à la reprise du niveau. Le jeu doit être relancé manuellement après chaque mort pour effectuer l'essai suivant.",
+        g_pathfinderRunning ? "ACTIF" : "arrêté",
+        g_pathfinderAttempt,
+        g_fwcWindows.size(),
+        g_pathPlan.size()
+    );
 }
 
 static void resetAttempt() {
@@ -1437,6 +1559,11 @@ static void resetAttempt() {
     g_clickRec = false;
     g_alive = true;
     g_finished = false;
+    g_clickHistory.clear();
+    g_pathIndex = 0;
+    g_autoRelease = false;
+    if (g_pathfinderRunning)
+        buildPathfinderPlan();
 
     g_clickTimes.clear();
     g_audioPeaks.clear();
@@ -1450,6 +1577,11 @@ static void resetAttempt() {
 static void resetAnalysis() {
     g_attempts.clear();
     g_syncScores.clear();
+    g_clickHistory.clear();
+    g_fwcWindows.clear();
+    g_pathPlan.clear();
+    g_pathfinderAttempt = 0;
+    g_pathfinderRunning = false;
 
     g_bestSurvival = -1;
     g_bestClickFrame = -1;
@@ -1474,11 +1606,12 @@ static std::string analysisReport() {
 
     return fmt::format(
         "### Sync\n- Moyenne : {}\n- Essais valides : {}\n\n"
-        "### FWC\n- Essais : {}\n- Meilleure survie : {}\n- Meilleur clic : {}\n- X : {:.0f}\n\n"
+        "### FWC\n- Clics mesurés : {}\n- Fenêtres spatiales : {}\n- Meilleure survie : {}\n- Meilleur clic : {}\n- X : {:.0f}\n\n"
         "### Learning\n- Niveaux : {}\n- Objets : {}\n- N-grammes : {}\n- Confiance Normal : {:.0f}%\n",
         avg<0.f ? "insuffisant" : fmt::format("{:.1f}/10",avg),
         g_syncScores.size(),
         g_attempts.size(),
+        g_fwcWindows.size(),
         g_bestSurvival>=0 ? fmt::format("{}f",g_bestSurvival) : "—",
         g_bestClickFrame>=0 ? fmt::format("{}f",g_bestClickFrame) : "—",
         g_bestX,
@@ -1827,6 +1960,31 @@ class $modify(AIPlayLayer,PlayLayer) {
 
         ++g_frame;
         sampleAudio();
+
+        if (g_pathfinderRunning) {
+            if (g_autoRelease) {
+                g_autoInput = true;
+                this->handleButton(false,1,true);
+                g_autoInput = false;
+                g_autoRelease = false;
+            }
+
+            if (g_pathPlan.empty())
+                buildPathfinderPlan();
+
+            while (g_pathIndex < g_pathPlan.size() &&
+                   g_pathPlan[g_pathIndex] < g_frame)
+                ++g_pathIndex;
+
+            if (g_pathIndex < g_pathPlan.size() &&
+                g_frame == g_pathPlan[g_pathIndex]) {
+                g_autoInput = true;
+                this->handleButton(true,1,true);
+                g_autoInput = false;
+                g_autoRelease = true;
+                ++g_pathIndex;
+            }
+        }
     }
 
     void destroyPlayer(PlayerObject* player,GameObject* obj) {
@@ -1838,6 +1996,8 @@ class $modify(AIPlayLayer,PlayLayer) {
                 g_frame,
                 player ? player->getPositionX() : 0.f
             );
+            if (g_pathfinderRunning)
+                ++g_pathfinderAttempt;
         }
 
         PlayLayer::destroyPlayer(player,obj);
@@ -1852,6 +2012,8 @@ class $modify(AIPlayLayer,PlayLayer) {
                 g_frame,
                 m_player1 ? m_player1->getPositionX() : 0.f
             );
+            if (g_pathfinderRunning)
+                g_pathfinderRunning = false;
         }
 
         PlayLayer::levelComplete();
@@ -1865,6 +2027,9 @@ class $modify(AIPlayLayer,PlayLayer) {
     void onQuit() {
         g_session = false;
         g_alive = false;
+        g_pathfinderRunning = false;
+        g_autoInput = false;
+        g_autoRelease = false;
 
         LearningStore::get().save();
 
@@ -1872,11 +2037,88 @@ class $modify(AIPlayLayer,PlayLayer) {
     }
 };
 
+class $modify(AIPauseLayer,PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+
+        auto ws = CCDirector::sharedDirector()->getWinSize();
+        auto* menu = CCMenu::create();
+        menu->setID("ai-fwc-pathfinder-menu");
+        menu->setPosition({0.f,0.f});
+
+        auto* fwc = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("FWC", "goldFont.fnt", "GJ_button_04.png", 0.8f),
+            this,
+            menu_selector(AIPauseLayer::onFWC)
+        );
+        fwc->setPosition({ws.width/2.f-62.f,ws.height*0.23f});
+        menu->addChild(fwc);
+
+        auto* path = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create(g_pathfinderRunning ? "Stop Pathfinder" : "Pathfinder", "goldFont.fnt", "GJ_button_05.png", 0.8f),
+            this,
+            menu_selector(AIPauseLayer::onPathfinder)
+        );
+        path->setPosition({ws.width/2.f+72.f,ws.height*0.23f});
+        menu->addChild(path);
+
+        this->addChild(menu,1000);
+    }
+
+    void onFWC(CCObject*) {
+        FLAlertLayer::create(
+            "Frame Window Calculator",
+            fwcReport().c_str(),
+            "OK"
+        )->show();
+    }
+
+    void onPathfinder(CCObject*) {
+        if (g_pathfinderRunning) {
+            g_pathfinderRunning = false;
+            g_pathPlan.clear();
+            FLAlertLayer::create(
+                "Pathfinder",
+                "Recherche arrêtée.",
+                "OK"
+            )->show();
+            return;
+        }
+
+        rebuildFWC();
+        buildPathfinderPlan();
+
+        if (g_pathPlan.empty()) {
+            FLAlertLayer::create(
+                "Pathfinder",
+                "Pas assez de données FWC. Effectue d'abord plusieurs essais avec des clics, puis consulte le FWC.",
+                "OK"
+            )->show();
+            return;
+        }
+
+        g_pathfinderRunning = true;
+        g_pathfinderAttempt = 0;
+        buildPathfinderPlan();
+
+        FLAlertLayer::create(
+            "Pathfinder activé",
+            fmt::format(
+                "{} clics sont programmés. Ferme la pause puis redémarre le niveau pour lancer le parcours. Après une mort, relance le niveau pour essayer le décalage suivant. Tu peux arrêter depuis le menu pause.",
+                g_pathPlan.size()
+            ).c_str(),
+            "OK"
+        )->show();
+    }
+};
+
 class $modify(AIGameLayer,GJBaseGameLayer) {
     void handleButton(bool down,int button,bool isPlayer1) {
-        if (down && button==1 && isPlayer1 && g_session && g_alive) {
+        if (down && button==1 && isPlayer1 && g_session && g_alive && !g_autoInput) {
             g_lastClickFrame = g_frame;
             g_clickRec = true;
+            float x = this->m_player1 ? this->m_player1->getPositionX() : 0.f;
+            g_clickHistory.push_back({g_frame,x});
             g_clickTimes.push_back(musicTime());
         }
 
