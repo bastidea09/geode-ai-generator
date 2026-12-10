@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <numeric>
 #include <unordered_set>
+#include <set>
 #include <functional>
 #include <memory>
 #include <cstdint>
@@ -140,12 +141,19 @@ struct DensityStats {
     uint64_t samples = 0;
 
     void add(double o, double orb, double p) {
-        double n = (double)samples;
-
-        objectsPerSec = (objectsPerSec*n + o)/(n+1);
-        orbsPerSec = (orbsPerSec*n + orb)/(n+1);
-        portalsPerSec = (portalsPerSec*n + p)/(n+1);
-
+        // Moyenne mobile exponentielle : les niveaux récents peuvent faire
+        // évoluer les densités sans effacer totalement l'historique.
+        constexpr double alpha = 0.12;
+        if (samples == 0) {
+            objectsPerSec = o;
+            orbsPerSec = orb;
+            portalsPerSec = p;
+        }
+        else {
+            objectsPerSec = objectsPerSec * (1.0 - alpha) + o * alpha;
+            orbsPerSec = orbsPerSec * (1.0 - alpha) + orb * alpha;
+            portalsPerSec = portalsPerSec * (1.0 - alpha) + p * alpha;
+        }
         ++samples;
     }
 };
@@ -165,6 +173,7 @@ struct LevelFeatures {
     DensityStats density;
 
     std::map<std::string,uint32_t> ngrams;
+    std::map<int,std::map<std::string,uint32_t>> ngramsByMode;
     std::map<std::pair<int,int>,uint32_t> modeTrans;
 
     float dualRate = 0.f;
@@ -178,6 +187,7 @@ struct LearningStore {
     std::map<int,DensityStats> byDiff;
     std::map<std::string,uint32_t> globalNgrams;
     std::map<int,std::map<std::string,uint32_t>> ngramsByDiff;
+    std::map<int,std::map<std::string,uint32_t>> ngramsByMode;
     std::map<std::pair<int,int>,uint32_t> modeTrans;
 
     static LearningStore& get() {
@@ -237,6 +247,16 @@ struct LearningStore {
 
                 for (auto const& [ng, value] : group)
                     ngramsByDiff[d][ng] = (uint32_t)value.asInt().unwrapOr(0);
+            }
+        }
+
+        if (j.contains("ngramsByMode") && j["ngramsByMode"].isObject()) {
+            for (auto const& [key, group] : j["ngramsByMode"]) {
+                int m = numFromString<int>(key).unwrapOr(-1);
+                if (m < 0 || m >= (int)GameMode::Count || !group.isObject())
+                    continue;
+                for (auto const& [ng, value] : group)
+                    ngramsByMode[m][ng] = (uint32_t)value.asInt().unwrapOr(0);
             }
         }
 
@@ -321,6 +341,17 @@ struct LearningStore {
 
         j["ngramsByDiff"] = ngd;
 
+        matjson::Value ngm = matjson::Value::object();
+        for (auto const& [mode, group] : ngramsByMode) {
+            matjson::Value entry = matjson::Value::object();
+            std::vector<std::pair<std::string,uint32_t>> sorted(group.begin(), group.end());
+            std::sort(sorted.begin(), sorted.end(), [](auto const& a, auto const& b) { return a.second > b.second; });
+            for (size_t i = 0; i < sorted.size() && i < 250; ++i)
+                entry[sorted[i].first] = (int64_t)sorted[i].second;
+            ngm[std::to_string(mode)] = entry;
+        }
+        j["ngramsByMode"] = ngm;
+
         matjson::Value mt = matjson::Value::object();
 
         for (auto const& [p,count] : modeTrans) {
@@ -363,6 +394,9 @@ struct LearningStore {
             globalNgrams[ng] += c;
             ngramsByDiff[d][ng] += c;
         }
+        for (auto const& [mode, group] : feat.ngramsByMode)
+            for (auto const& [ng, count] : group)
+                ngramsByMode[mode][ng] += count;
 
         for (auto& [p,c] : feat.modeTrans)
             modeTrans[p] += c;
@@ -386,12 +420,16 @@ struct LearningStore {
         return std::min(1.f,(float)it->second.samples/30.f);
     }
 
-    std::string sampleNgram(Diff d) const {
+    std::string sampleNgram(Diff d, GameMode mode) const {
         const std::map<std::string,uint32_t>* src = &globalNgrams;
+
+        auto modeIt = ngramsByMode.find((int)mode);
+        if (modeIt != ngramsByMode.end() && modeIt->second.size() >= 5)
+            src = &modeIt->second;
 
         auto it = ngramsByDiff.find((int)d);
 
-        if (it != ngramsByDiff.end() && it->second.size() > 8)
+        if (src == &globalNgrams && it != ngramsByDiff.end() && it->second.size() > 8)
             src = &it->second;
 
         if (src->empty())
@@ -617,6 +655,7 @@ static LevelFeatures extractFeatures(
                     recent[recent.size()-1];
 
                 f.ngrams[ng]++;
+                f.ngramsByMode[(int)cur][ng]++;
             }
         }
     }
@@ -712,9 +751,17 @@ static int trainFromSavedLevels() {
                 level->m_audioTrack
             );
 
-            if (feat.totalObjects <= 0) {
+            // Écarte les niveaux vides ou trop courts : ils fausseraient les
+            // densités et les motifs appris. Les niveaux Auto restent admis,
+            // mais leur densité est volontairement ramenée vers une influence faible.
+            if (feat.totalObjects < 20 || feat.duration < 8.f) {
                 ++skipped;
                 continue;
+            }
+            if (feat.stars <= 0) {
+                feat.density.objectsPerSec *= 0.65;
+                feat.density.orbsPerSec *= 0.65;
+                feat.density.portalsPerSec *= 0.65;
             }
 
             LearningStore::get().learn(feat);
@@ -813,7 +860,7 @@ class SmartGenerator {
         return chance(0.08f);
     }
 
-    float gap(GameMode m,float d,float prevW) {
+    float gap(GameMode m,float d,float prevW,bool onPeak) {
         float minG = 110.f;
         float maxG = 240.f;
 
@@ -864,7 +911,13 @@ class SmartGenerator {
 
         minG = std::max(85.f,std::max(minG,80.f+prevW*0.42f));
         maxG = std::max(minG+25.f,maxG);
-
+        if (onPeak) {
+            float syncPull = std::clamp(cfg.syncBias, 0.f, 1.f) * 0.12f;
+            minG *= (1.f - syncPull);
+            maxG *= (1.f - syncPull);
+            minG = std::max(70.f, minG);
+            maxG = std::max(minG + 20.f, maxG);
+        }
         return snap(frand(minG,maxG));
     }
 
@@ -1012,19 +1065,17 @@ class SmartGenerator {
             }
 
             case GameMode::Ship: {
-                block(x,75.f);
-
-                if (chance(0.55f))
-                    block(x+60.f,135.f);
-
-                if (d>0.4f && chance(0.4f))
-                    spike(x+120.f);
-
-                if (chance(0.3f))
-                    yorb(x+90.f,165.f);
-
+                // Alternance de hauteurs pour varier les couloirs sans créer
+                // systématiquement une rangée d'obstacles au même Y.
+                float low = (float)irand(45, 90);
+                float high = (float)irand(150, 210);
+                block(x, low);
+                if (chance(0.65f)) block(x+60.f, high);
+                if (chance(0.30f)) block(x+120.f, low + 30.f);
+                if (d>0.4f && chance(0.30f)) spike(x+150.f, 15.f);
+                if (chance(0.25f)) yorb(x+90.f, (low+high)*0.5f);
                 pushEv("block");
-                return 150.f;
+                return 180.f;
             }
 
             case GameMode::Ball: {
@@ -1054,19 +1105,14 @@ class SmartGenerator {
             }
 
             case GameMode::Wave: {
-                block(x,105.f);
-
-                if (d>0.3f)
-                    block(x+60.f,165.f);
-
-                if (chance(0.45f))
-                    block(x+120.f,75.f);
-
-                if (chance(0.25f))
-                    spike(x+180.f,45.f);
-
+                float lower = (float)irand(45, 90);
+                float upper = (float)irand(150, 210);
+                block(x, lower);
+                block(x+60.f, upper);
+                if (chance(0.65f)) block(x+120.f, lower + 15.f);
+                if (chance(0.45f)) block(x+180.f, upper - 15.f);
                 pushEv("block");
-                return 180.f;
+                return 220.f;
             }
 
             case GameMode::Robot: {
@@ -1116,19 +1162,22 @@ class SmartGenerator {
         if (act==Act::Break) densMul = 0.55f;
         if (act==Act::Final) densMul = 1.15f;
 
+        bool inMini = false;
+        bool inDual = false;
         while (safety++ < 140) {
-            float g = gap(m,d,prevW)/densMul;
+            bool predictedPeak = nearPeak(x,levelStart,levelEnd);
+            float g = gap(m,d,prevW,predictedPeak)/densMul;
 
             x = snap(x+g);
 
             if (x+220.f >= endX)
                 break;
 
-            bool onPeak = nearPeak(x,levelStart,levelEnd);
+            bool onPeak = predictedPeak;
             float w = 0.f;
 
             if (chance(0.55f+LearningStore::get().confidence(cfg.difficulty)*0.3f)) {
-                std::string ng = LearningStore::get().sampleNgram(cfg.difficulty);
+                std::string ng = LearningStore::get().sampleNgram(cfg.difficulty,m);
 
                 if (!ng.empty())
                     w = tryNgram(ng,x,d,onPeak);
@@ -1137,13 +1186,15 @@ class SmartGenerator {
             if (w < 15.f)
                 w = fallbackPattern(m,x,d,onPeak);
 
-            if (cfg.allowMini && act==Act::Drop && chance(0.08f)) {
+            if (cfg.allowMini && act==Act::Drop && !inMini && chance(0.08f)) {
                 miniPortal(x+w+20.f,true);
+                inMini = true;
                 w += 50.f;
             }
 
-            if (cfg.allowDual && act==Act::Final && chance(0.07f)) {
+            if (cfg.allowDual && act==Act::Final && !inDual && chance(0.07f)) {
                 dualPortal(x+w+20.f,true);
+                inDual = true;
                 w += 50.f;
             }
 
@@ -1160,6 +1211,12 @@ class SmartGenerator {
                 prevW = 0.f;
             }
         }
+        // Referme les états spéciaux dans une zone tampon dégagée avant la
+        // prochaine section pour ne pas propager mini/dual accidentellement.
+        if (inMini)
+            miniPortal(std::max(startX + 30.f, endX - 100.f), false);
+        if (inDual)
+            dualPortal(std::max(startX + 30.f, endX - 100.f), false);
     }
 
 public:
@@ -1269,32 +1326,56 @@ struct TimingAttempt {
     int clickFrame = -1;
     int deathFrame = -1;
     int survival = 0;
+    float clickX = 0.f;
     float progressX = 0.f;
+    float unitsPerFrame = 3.f;
+    int holdFrames = 1;
+    bool successful = false;
+    bool automated = false;
 };
 
-// Une fenêtre FWC est une plage de frames observées pour une même zone X.
-// Elle est construite à partir de clics réellement observés pendant les essais.
+// Le FWC ne prétend pas connaître toutes les frames possibles : il conserve
+// séparément les timings testés et ceux qui ont réellement donné un résultat.
 struct FWCWindow {
     int minFrame = 0;
     int maxFrame = 0;
+    int minTestFrame = 0;
+    int maxTestFrame = 0;
     int samples = 0;
-    int usefulSamples = 0;
+    int successes = 0;
+    int failures = 0;
+    float zoneWidth = 60.f;
+    int holdFrames = 1;
 };
 
 struct ClickRecord {
     int frame = -1;
     float x = 0.f;
+    float unitsPerFrame = 3.f;
+    int holdFrames = 1;
+    bool automated = false;
+};
+
+struct PathStep {
+    int frame = -1;
+    int holdFrames = 1;
 };
 
 static std::vector<TimingAttempt> g_attempts;
 static std::vector<ClickRecord> g_clickHistory;
 static std::map<int,FWCWindow> g_fwcWindows;
-static std::vector<int> g_pathPlan;
+static std::vector<PathStep> g_pathPlan;
 static size_t g_pathIndex = 0;
 static int g_pathfinderAttempt = 0;
 static bool g_pathfinderRunning = false;
+static bool g_fwcRunning = false;
+static int g_fwcNextFrame = 30;
+static int g_fwcTrial = 0;
+static int g_autoHoldRemaining = 0;
 static bool g_autoInput = false;
 static bool g_autoRelease = false;
+static bool g_autoRestartPending = false;
+static std::set<std::pair<int,int>> g_testedFrames;
 static std::vector<float> g_syncScores;
 static std::vector<float> g_clickTimes;
 static std::vector<float> g_audioPeaks;
@@ -1310,6 +1391,9 @@ static float g_prevPrevLevel = 0.f;
 static float g_prevMusic = 0.f;
 static float g_lastPeak = -10.f;
 static float g_lastMusic = 0.f;
+static float g_prevPlayerX = -1.f;
+static float g_estimatedUnitsPerFrame = 3.f;
+static float g_audioMean = 0.006f;
 
 static bool g_clickRec = false;
 static bool g_alive = false;
@@ -1353,11 +1437,13 @@ static void sampleAudio() {
     float lvl = audioLevel();
     float t = musicTime();
 
+    g_audioMean = g_audioMean * 0.97f + lvl * 0.03f;
+    float adaptiveThreshold = std::max(0.008f, g_audioMean * 1.8f);
     bool peak =
         g_prevLevel > g_prevPrevLevel &&
         g_prevLevel >= lvl &&
-        g_prevLevel > 0.015f &&
-        (g_prevMusic-g_lastPeak) > 0.18f;
+        g_prevLevel > adaptiveThreshold &&
+        (g_prevMusic-g_lastPeak) > 0.16f;
 
     if (peak) {
         g_audioPeaks.push_back(g_prevMusic);
@@ -1432,10 +1518,11 @@ static void finishAttempt() {
     g_lastPeak = -10.f;
 }
 
-static int fwcBucket(float x) {
-    // Regroupement spatial de 60 unités : suffisamment fin pour distinguer
-    // plusieurs obstacles, sans prétendre identifier chaque objet du niveau.
-    return (int)std::floor(std::max(0.f,x)/60.f);
+static int fwcBucket(float x, float unitsPerFrame = 3.f) {
+    // Une zone correspond à environ vingt frames de déplacement : sa largeur
+    // s'adapte donc à la vitesse estimée du joueur.
+    float width = std::clamp(unitsPerFrame * 20.f, 30.f, 120.f);
+    return (int)std::floor(std::max(0.f,x) / width);
 }
 
 static void rebuildFWC() {
@@ -1445,111 +1532,198 @@ static void rebuildFWC() {
         if (a.clickFrame < 0)
             continue;
 
-        int key = fwcBucket(a.progressX);
+        int spatialBucket = fwcBucket(a.clickX, a.unitsPerFrame);
+        int key = spatialBucket * 10 + std::clamp(a.holdFrames, 1, 9);
         auto& w = g_fwcWindows[key];
 
+        if (w.samples == 0) {
+            w.minTestFrame = a.clickFrame;
+            w.maxTestFrame = a.clickFrame;
+            w.zoneWidth = std::clamp(a.unitsPerFrame * 20.f, 30.f, 120.f);
+            w.holdFrames = std::clamp(a.holdFrames, 1, 9);
+        }
+        else {
+            w.minTestFrame = std::min(w.minTestFrame, a.clickFrame);
+            w.maxTestFrame = std::max(w.maxTestFrame, a.clickFrame);
+        }
+
         ++w.samples;
-        if (a.survival >= 3) {
-            if (w.usefulSamples == 0) {
+
+        if (a.successful) {
+            if (w.successes == 0) {
                 w.minFrame = a.clickFrame;
                 w.maxFrame = a.clickFrame;
             }
             else {
-                w.minFrame = std::min(w.minFrame,a.clickFrame);
-                w.maxFrame = std::max(w.maxFrame,a.clickFrame);
+                w.minFrame = std::min(w.minFrame, a.clickFrame);
+                w.maxFrame = std::max(w.maxFrame, a.clickFrame);
             }
-            ++w.usefulSamples;
+            ++w.successes;
+        }
+        else {
+            ++w.failures;
         }
     }
 }
 
-static void saveAttempt(int df,float finalX) {
+static void saveAttempt(int df, float finalX) {
     if (g_clickHistory.empty())
         return;
 
-    for (auto const& click : g_clickHistory) {
-        int survival = std::max(0,df-click.frame);
-        TimingAttempt a{
-            click.frame,
-            df,
-            survival,
-            click.x > 0.f ? click.x : finalX
-        };
-        g_attempts.push_back(a);
+    // On n'évalue que le dernier clic de l'essai : les clics précédents
+    // seraient contaminés par les actions effectuées après eux.
+    auto const& click = g_clickHistory.back();
+    int survival = std::max(0, df - click.frame);
+    float progress = std::max(0.f, finalX - click.x);
 
-        if (a.survival > g_bestSurvival)
-            g_bestSurvival = a.survival;
+    // C'est un indicateur de progression, pas une preuve mathématique que
+    // la frame est gagnante. Les mesures restent expérimentales.
+    float speed = std::clamp(click.unitsPerFrame, 1.0f, 8.0f);
+    int requiredSurvival = std::max(6, (int)std::ceil(36.f / speed));
+    float requiredProgress = std::max(45.f, speed * 20.f);
+    bool successful = survival >= requiredSurvival && progress >= requiredProgress;
 
-        if (a.progressX > g_bestX) {
-            g_bestX = a.progressX;
-            g_bestClickFrame = a.clickFrame;
-        }
+    TimingAttempt a;
+    a.clickFrame = click.frame;
+    a.deathFrame = df;
+    a.survival = survival;
+    a.clickX = click.x;
+    a.progressX = progress;
+    a.unitsPerFrame = click.unitsPerFrame;
+    a.holdFrames = click.holdFrames;
+    a.successful = successful;
+    a.automated = click.automated;
+    g_attempts.push_back(a);
+    log::info("[FWC] frame={} hold={} speed={:.2f} survival={} progress={:.1f} result={}",
+        a.clickFrame, a.holdFrames, a.unitsPerFrame, a.survival, a.progressX,
+        a.successful ? "success" : "fail");
+    int testedKey = fwcBucket(a.clickX, a.unitsPerFrame) * 10 + std::clamp(a.holdFrames, 1, 9);
+    g_testedFrames.insert({testedKey, a.clickFrame});
+
+    if (survival > g_bestSurvival)
+        g_bestSurvival = survival;
+
+    if (progress > g_bestX) {
+        g_bestX = progress;
+        g_bestClickFrame = click.frame;
     }
 
     g_clickHistory.clear();
     rebuildFWC();
 }
 
+// Le Pathfinder ne lance qu'un clic par tentative. Il choisit une zone ayant
+// déjà des réussites, puis explore le milieu et les bords de la plage gagnante.
 static void buildPathfinderPlan() {
     g_pathPlan.clear();
     g_pathIndex = 0;
 
-    for (auto const& [bucket,w] : g_fwcWindows) {
-        if (w.usefulSamples < 2)
+    int bestBucket = -1;
+    float bestRate = -1.f;
+    int bestSamples = 0;
+
+    for (auto const& [bucket, w] : g_fwcWindows) {
+        if (w.successes < 2 || w.samples < 3)
             continue;
-
-        int width = std::max(0,w.maxFrame-w.minFrame);
-        int candidate = w.minFrame;
-
-        // Le Pathfinder explore progressivement les frames observées dans
-        // la fenêtre FWC, au lieu de choisir arbitrairement une frame.
-        if (width > 0)
-            candidate += g_pathfinderAttempt % (width+1);
-
-        if (g_pathPlan.empty() || candidate > g_pathPlan.back())
-            g_pathPlan.push_back(candidate);
+        float rate = (float)w.successes / (float)w.samples;
+        if (rate > bestRate || (rate == bestRate && w.successes > bestSamples)) {
+            bestRate = rate;
+            bestSamples = w.successes;
+            bestBucket = bucket;
+        }
     }
+
+    if (bestBucket < 0)
+        return;
+
+    auto const& w = g_fwcWindows.at(bestBucket);
+    int lo = w.minFrame;
+    int hi = w.maxFrame;
+    int width = std::max(0, hi - lo);
+    int attempt = std::max(0, g_pathfinderAttempt);
+    int center = lo + width / 2;
+
+    // Centre d'abord, puis bords et offsets. Les frames déjà testées dans
+    // cette zone sont sautées pour ne pas gaspiller d'essais.
+    std::vector<int> candidates;
+    candidates.push_back(center);
+    candidates.push_back(lo);
+    candidates.push_back(hi);
+    for (int off = 1; off <= width; ++off) {
+        candidates.push_back(center - off);
+        candidates.push_back(center + off);
+    }
+
+    for (int candidate : candidates) {
+        if (candidate < lo || candidate > hi)
+            continue;
+        if (g_testedFrames.count({bestBucket, candidate}))
+            continue;
+        g_pathPlan.push_back({candidate, bestBucket % 10});
+        return;
+    }
+
+    // Si toute la plage est connue, on reprend une exploration locale autour
+    // du meilleur centre avec un pas d'une frame.
+    int candidate = lo + (attempt % (width + 1));
+    g_pathPlan.push_back({candidate, bestBucket % 10});
 }
 
 static std::string fwcReport() {
     rebuildFWC();
     if (g_fwcWindows.empty()) {
-        return "Pas encore assez de données. Joue plusieurs essais et effectue des clics aux endroits à analyser.\n\nLe FWC mesure les plages observées ; il ne choisit pas le meilleur timing.";
+        return "Pas encore de données. Joue plusieurs essais et effectue des clics aux endroits à analyser.\n\nLe FWC compare les résultats des clics ; il ne choisit pas le meilleur timing.";
     }
 
-    bool hasUseful = false;
-    for (auto const& [bucket,w] : g_fwcWindows)
-        if (w.usefulSamples > 0) hasUseful = true;
-    if (!hasUseful)
-        return "Des clics ont été enregistrés, mais aucune fenêtre exploitable n'a encore été mesurée. Il faut répéter les essais et survivre au moins 3 frames après certains clics.";
-
-    std::string out = "Fenêtres FWC observées\n\n";
+    std::string out = "Résultats FWC observés\n\n";
     int shown = 0;
-    for (auto const& [bucket,w] : g_fwcWindows) {
-        if (w.usefulSamples == 0)
+    int totalSamples = 0;
+    int totalSuccesses = 0;
+
+    for (auto const& [bucket, w] : g_fwcWindows) {
+        totalSamples += w.samples;
+        totalSuccesses += w.successes;
+        if (w.samples == 0)
             continue;
         if (shown++ >= 12) {
             out += "...\n";
             break;
         }
-        out += fmt::format(
-            "Zone X {} : {}–{} frames (largeur {}, {} essais, {} avec survie ≥3f)\n",
-            bucket*60, w.minFrame, w.maxFrame,
-            w.maxFrame-w.minFrame+1, w.samples, w.usefulSamples
-        );
+
+        if (w.successes > 0) {
+            out += fmt::format(
+                "Zone X ~{:.0f} : appui {}f, frames gagnantes observées {}–{} ({} frames), {} réussite(s) / {} essai(s), plage testée {}–{}\n",
+                (bucket / 10) * w.zoneWidth, w.holdFrames, w.minFrame, w.maxFrame,
+                w.maxFrame - w.minFrame + 1,
+                w.successes, w.samples, w.minTestFrame, w.maxTestFrame
+            );
+        }
+        else {
+            out += fmt::format(
+                "Zone X ~{:.0f} : appui {}f, aucune réussite ({}/{} essais), frames testées {}–{}\n",
+                (bucket / 10) * w.zoneWidth, w.holdFrames, w.failures, w.samples,
+                w.minTestFrame, w.maxTestFrame
+            );
+        }
     }
-    out += "\nLes fenêtres sont empiriques : elles deviennent plus fiables avec des essais répétés.";
+
+    out += fmt::format(
+        "\nBilan : {} réussite(s) sur {} clic(s) mesuré(s).\n",
+        totalSuccesses, totalSamples
+    );
+    out += "Une plage gagnante est empirique : seules les frames réellement testées sont prises en compte. Elle ne garantit pas que toutes les frames intermédiaires fonctionnent.";
     return out;
 }
 
 static std::string pathfinderReport() {
+    rebuildFWC();
     buildPathfinderPlan();
     return fmt::format(
-        "Pathfinder : {}\nEssais de recherche : {}\nFenêtres FWC disponibles : {}\nClics programmés : {}\n\nLe parcours sera testé à la reprise du niveau. Le jeu doit être relancé manuellement après chaque mort pour effectuer l'essai suivant.",
+        "Pathfinder : {}\nEssais effectués : {}\nZones FWC : {}\nProchain clic : {}\n\nUn seul timing est testé par tentative. Après une mort, relance le niveau pour essayer le timing suivant.",
         g_pathfinderRunning ? "ACTIF" : "arrêté",
         g_pathfinderAttempt,
         g_fwcWindows.size(),
-        g_pathPlan.size()
+        g_pathPlan.empty() ? "aucun" : fmt::format("frame {} (appui {}f)", g_pathPlan.front().frame, g_pathPlan.front().holdFrames)
     );
 }
 
@@ -1562,6 +1736,9 @@ static void resetAttempt() {
     g_clickHistory.clear();
     g_pathIndex = 0;
     g_autoRelease = false;
+    g_autoHoldRemaining = 0;
+    g_autoRestartPending = false;
+    g_prevPlayerX = -1.f;
     if (g_pathfinderRunning)
         buildPathfinderPlan();
 
@@ -1582,10 +1759,18 @@ static void resetAnalysis() {
     g_pathPlan.clear();
     g_pathfinderAttempt = 0;
     g_pathfinderRunning = false;
+    g_fwcRunning = false;
+    g_fwcNextFrame = 30;
+    g_fwcTrial = 0;
+    g_testedFrames.clear();
+    g_autoHoldRemaining = 0;
+    g_autoRestartPending = false;
 
     g_bestSurvival = -1;
     g_bestClickFrame = -1;
     g_bestX = 0.f;
+    g_estimatedUnitsPerFrame = 3.f;
+    g_audioMean = 0.006f;
 
     resetAttempt();
 }
@@ -1606,7 +1791,7 @@ static std::string analysisReport() {
 
     return fmt::format(
         "### Sync\n- Moyenne : {}\n- Essais valides : {}\n\n"
-        "### FWC\n- Clics mesurés : {}\n- Fenêtres spatiales : {}\n- Meilleure survie : {}\n- Meilleur clic : {}\n- X : {:.0f}\n\n"
+        "### FWC\n- Clics mesurés : {}\n- Zones analysées : {}\n- Meilleure survie : {}\n- Meilleur clic : {}\n- Progression après clic : {:.0f}\n\n"
         "### Learning\n- Niveaux : {}\n- Objets : {}\n- N-grammes : {}\n- Confiance Normal : {:.0f}%\n",
         avg<0.f ? "insuffisant" : fmt::format("{:.1f}/10",avg),
         g_syncScores.size(),
@@ -1637,7 +1822,7 @@ protected:
     Slider* m_syncSlider = nullptr;
 
     bool init(std::function<void(GenSettings)> cb) {
-        if (!geode::Popup::init(340.f,280.f))
+        if (!geode::Popup::init(340.f,320.f))
             return false;
 
         m_callback = std::move(cb);
@@ -1665,7 +1850,7 @@ protected:
         dmenu->setPosition({0,0});
 
         auto* dprev = CCMenuItemExt::createSpriteExtra(
-            CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png"),
+            CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png") ? CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png") : ButtonSprite::create("<"),
             [this](CCObject*) {
                 int v = std::max(0,(int)m_cfg.difficulty-1);
                 m_cfg.difficulty = (Diff)v;
@@ -1678,7 +1863,7 @@ protected:
         dmenu->addChild(dprev);
 
         auto* dnext = CCMenuItemExt::createSpriteExtra(
-            CCSprite::createWithSpriteFrameName("GJ_arrow_02_001.png"),
+            CCSprite::createWithSpriteFrameName("GJ_arrow_02_001.png") ? CCSprite::createWithSpriteFrameName("GJ_arrow_02_001.png") : ButtonSprite::create(">"),
             [this](CCObject*) {
                 int v = std::min((int)Diff::Count-1,(int)m_cfg.difficulty+1);
                 m_cfg.difficulty = (Diff)v;
@@ -1712,7 +1897,7 @@ protected:
         lmenu->setPosition({0,0});
 
         auto* lprev = CCMenuItemExt::createSpriteExtra(
-            CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png"),
+            CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png") ? CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png") : ButtonSprite::create("<"),
             [this](CCObject*) {
                 int v = std::max(0,(int)m_cfg.length-1);
                 m_cfg.length = (LengthCat)v;
@@ -1725,7 +1910,7 @@ protected:
         lmenu->addChild(lprev);
 
         auto* lnext = CCMenuItemExt::createSpriteExtra(
-            CCSprite::createWithSpriteFrameName("GJ_arrow_02_001.png"),
+            CCSprite::createWithSpriteFrameName("GJ_arrow_02_001.png") ? CCSprite::createWithSpriteFrameName("GJ_arrow_02_001.png") : ButtonSprite::create(">"),
             [this](CCObject*) {
                 int v = std::min((int)LengthCat::Count-1,(int)m_cfg.length+1);
                 m_cfg.length = (LengthCat)v;
@@ -1783,7 +1968,7 @@ protected:
         smenu->setPosition({0,0});
 
         auto* sprev = CCMenuItemExt::createSpriteExtra(
-            CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png"),
+            CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png") ? CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png") : ButtonSprite::create("<"),
             [this](CCObject*) {
                 m_cfg.sections = std::max(2,m_cfg.sections-1);
                 m_secLabel->setString(std::to_string(m_cfg.sections).c_str());
@@ -1795,7 +1980,7 @@ protected:
         smenu->addChild(sprev);
 
         auto* snext = CCMenuItemExt::createSpriteExtra(
-            CCSprite::createWithSpriteFrameName("GJ_arrow_02_001.png"),
+            CCSprite::createWithSpriteFrameName("GJ_arrow_02_001.png") ? CCSprite::createWithSpriteFrameName("GJ_arrow_02_001.png") : ButtonSprite::create(">"),
             [this](CCObject*) {
                 m_cfg.sections = std::min(MAX_SECTIONS,m_cfg.sections+1);
                 m_secLabel->setString(std::to_string(m_cfg.sections).c_str());
@@ -1807,6 +1992,49 @@ protected:
         smenu->addChild(snext);
 
         m_mainLayer->addChild(smenu);
+
+        // Sélection des modes de jeu : chaque bouton affiche son état.
+        auto* modeMenu = CCMenu::create();
+        modeMenu->setPosition({0.f,0.f});
+        static const char* shortModes[] = {"C", "S", "B", "U", "W", "R", "Sp"};
+        for (int i = 0; i < (int)GameMode::Count; ++i) {
+            auto* label = CCLabelBMFont::create(
+                fmt::format("{}:{}", shortModes[i], m_cfg.modes[i] ? "ON" : "OFF").c_str(),
+                "chatFont.fnt"
+            );
+            label->setScale(0.42f);
+            label->setColor(m_cfg.modes[i] ? ccColor3B{120,255,140} : ccColor3B{180,180,180});
+            auto* item = CCMenuItemExt::createSpriteExtra(label, [this, i, label](CCObject*) {
+                m_cfg.modes[i] = !m_cfg.modes[i];
+                label->setString(fmt::format("{}:{}", shortModes[i], m_cfg.modes[i] ? "ON" : "OFF").c_str());
+                label->setColor(m_cfg.modes[i] ? ccColor3B{120,255,140} : ccColor3B{180,180,180});
+            });
+            item->setPosition({48.f + i * 40.f, 112.f});
+            modeMenu->addChild(item);
+        }
+        m_mainLayer->addChild(modeMenu);
+
+        auto* optionMenu = CCMenu::create();
+        optionMenu->setPosition({0.f,0.f});
+        auto addOption = [this, optionMenu](const char* title, bool* value, float x) {
+            auto* label = CCLabelBMFont::create(
+                fmt::format("{}:{}", title, *value ? "ON" : "OFF").c_str(),
+                "chatFont.fnt"
+            );
+            label->setScale(0.40f);
+            auto* item = CCMenuItemExt::createSpriteExtra(label, [value, label, title](CCObject*) {
+                *value = !*value;
+                label->setString(fmt::format("{}:{}", title, *value ? "ON" : "OFF").c_str());
+                label->setColor(*value ? ccColor3B{120,255,140} : ccColor3B{180,180,180});
+            });
+            item->setPosition({x, 88.f});
+            optionMenu->addChild(item);
+        };
+        addOption("Dual", &m_cfg.allowDual, 55.f);
+        addOption("Mini", &m_cfg.allowMini, 125.f);
+        addOption("Dash", &m_cfg.allowDash, 195.f);
+        addOption("TP", &m_cfg.allowTeleport, 265.f);
+        m_mainLayer->addChild(optionMenu);
 
         auto* btnMenu = CCMenu::create();
         btnMenu->setPosition({0,0});
@@ -1914,6 +2142,37 @@ static void applyGeneration(LevelEditorLayer* editor,const GenSettings& cfg) {
     )->show();
 }
 
+// -------------------- Learning data backup --------------------
+
+static bool exportLearningStore() {
+    auto& store = LearningStore::get();
+    store.save();
+    auto source = std::filesystem::path(store.path());
+    auto target = Mod::get()->getSaveDir() / "smart_v2_store_export.json";
+    std::error_code ec;
+    std::filesystem::copy_file(source, target, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+        log::warn("[Store] export failed: {}", ec.message());
+        return false;
+    }
+    return true;
+}
+
+static bool importLearningStore() {
+    auto& store = LearningStore::get();
+    auto source = Mod::get()->getSaveDir() / "smart_v2_store_import.json";
+    auto target = std::filesystem::path(store.path());
+    if (!std::filesystem::exists(source))
+        return false;
+    std::error_code ec;
+    std::filesystem::copy_file(source, target, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec)
+        return false;
+    store = LearningStore{};
+    store.load();
+    return true;
+}
+
 // -------------------- Hooks --------------------
 
 class $modify(AIPlayLayer,PlayLayer) {
@@ -1961,23 +2220,51 @@ class $modify(AIPlayLayer,PlayLayer) {
         ++g_frame;
         sampleAudio();
 
-        if (g_pathfinderRunning) {
-            if (g_autoRelease) {
+        if (m_player1) {
+            float px = m_player1->getPositionX();
+            if (g_prevPlayerX >= 0.f) {
+                float dx = std::abs(px - g_prevPlayerX);
+                if (dx > 0.01f && dx < 40.f)
+                    g_estimatedUnitsPerFrame = std::clamp(
+                        g_estimatedUnitsPerFrame * 0.85f + dx * 0.15f,
+                        1.f, 8.f
+                    );
+            }
+            g_prevPlayerX = px;
+        }
+
+        if (g_autoRelease) {
+            if (g_autoHoldRemaining > 0)
+                --g_autoHoldRemaining;
+            if (g_autoHoldRemaining <= 0) {
                 g_autoInput = true;
                 this->handleButton(false,1,true);
                 g_autoInput = false;
                 g_autoRelease = false;
             }
+        }
 
+        if (g_fwcRunning && !g_clickRec && g_frame >= g_fwcNextFrame) {
+            g_autoHoldRemaining = 1 + (g_fwcTrial % 3);
+            g_autoInput = true;
+            this->handleButton(true,1,true);
+            g_autoInput = false;
+            g_autoRelease = true;
+            ++g_fwcTrial;
+        }
+
+        if (g_pathfinderRunning) {
             if (g_pathPlan.empty())
                 buildPathfinderPlan();
 
             while (g_pathIndex < g_pathPlan.size() &&
-                   g_pathPlan[g_pathIndex] < g_frame)
+                   g_pathPlan[g_pathIndex].frame < g_frame)
                 ++g_pathIndex;
 
             if (g_pathIndex < g_pathPlan.size() &&
-                g_frame == g_pathPlan[g_pathIndex]) {
+                g_frame == g_pathPlan[g_pathIndex].frame) {
+                int hold = std::clamp(g_pathPlan[g_pathIndex].holdFrames, 1, 6);
+                g_autoHoldRemaining = hold;
                 g_autoInput = true;
                 this->handleButton(true,1,true);
                 g_autoInput = false;
@@ -1985,6 +2272,15 @@ class $modify(AIPlayLayer,PlayLayer) {
                 ++g_pathIndex;
             }
         }
+    }
+
+    void autoRestart(float) {
+        if (!g_session || (!g_fwcRunning && !g_pathfinderRunning)) {
+            g_autoRestartPending = false;
+            return;
+        }
+        g_autoRestartPending = false;
+        this->resetLevel();
     }
 
     void destroyPlayer(PlayerObject* player,GameObject* obj) {
@@ -2001,6 +2297,16 @@ class $modify(AIPlayLayer,PlayLayer) {
         }
 
         PlayLayer::destroyPlayer(player,obj);
+        if (player == m_player1 && (g_fwcRunning || g_pathfinderRunning) && !g_autoRestartPending) {
+            if (g_fwcRunning) {
+                if (g_clickHistory.empty())
+                    g_fwcNextFrame += 1;
+                else
+                    g_fwcNextFrame += 1;
+            }
+            g_autoRestartPending = true;
+            this->scheduleOnce(schedule_selector(AIPlayLayer::autoRestart), 0.45f);
+        }
     }
 
     void levelComplete() {
@@ -2012,8 +2318,8 @@ class $modify(AIPlayLayer,PlayLayer) {
                 g_frame,
                 m_player1 ? m_player1->getPositionX() : 0.f
             );
-            if (g_pathfinderRunning)
-                g_pathfinderRunning = false;
+            g_pathfinderRunning = false;
+            g_fwcRunning = false;
         }
 
         PlayLayer::levelComplete();
@@ -2028,6 +2334,7 @@ class $modify(AIPlayLayer,PlayLayer) {
         g_session = false;
         g_alive = false;
         g_pathfinderRunning = false;
+        g_fwcRunning = false;
         g_autoInput = false;
         g_autoRelease = false;
 
@@ -2047,7 +2354,7 @@ class $modify(AIPauseLayer,PauseLayer) {
         menu->setPosition({0.f,0.f});
 
         auto* fwc = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("FWC", "goldFont.fnt", "GJ_button_04.png", 0.8f),
+            ButtonSprite::create(g_fwcRunning ? "Stop FWC" : "FWC Auto", "goldFont.fnt", "GJ_button_04.png", 0.8f),
             this,
             menu_selector(AIPauseLayer::onFWC)
         );
@@ -2062,13 +2369,96 @@ class $modify(AIPauseLayer,PauseLayer) {
         path->setPosition({ws.width/2.f+72.f,ws.height*0.23f});
         menu->addChild(path);
 
+        auto* reset = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Reset stats", "goldFont.fnt", "GJ_button_02.png", 0.65f),
+            this,
+            menu_selector(AIPauseLayer::onResetStats)
+        );
+        reset->setPosition({ws.width/2.f, ws.height*0.16f});
+        menu->addChild(reset);
+
+        auto* report = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("FWC report", "goldFont.fnt", "GJ_button_02.png", 0.55f),
+            this,
+            menu_selector(AIPauseLayer::onFWCReport)
+        );
+        report->setPosition({ws.width/2.f - 105.f, ws.height*0.105f});
+        menu->addChild(report);
+
+        auto* exportBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Export", "goldFont.fnt", "GJ_button_02.png", 0.55f),
+            this,
+            menu_selector(AIPauseLayer::onExport)
+        );
+        exportBtn->setPosition({ws.width/2.f, ws.height*0.105f});
+        menu->addChild(exportBtn);
+
+        auto* importBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Import", "goldFont.fnt", "GJ_button_02.png", 0.55f),
+            this,
+            menu_selector(AIPauseLayer::onImport)
+        );
+        importBtn->setPosition({ws.width/2.f + 105.f, ws.height*0.105f});
+        menu->addChild(importBtn);
+
         this->addChild(menu,1000);
     }
 
-    void onFWC(CCObject*) {
+    void onResetStats(CCObject*) {
+        resetAnalysis();
+        LearningStore::get().save();
+        FLAlertLayer::create("Statistiques", "Les statistiques de la session FWC/Pathfinder/Sync ont été réinitialisées. Les données d'apprentissage des niveaux sont conservées.", "OK")->show();
+    }
+
+    void onFWCReport(CCObject*) {
+        FLAlertLayer::create("FWC – Résultats", fwcReport().c_str(), "OK")->show();
+    }
+
+    void onExport(CCObject*) {
+        bool ok = exportLearningStore();
         FLAlertLayer::create(
-            "Frame Window Calculator",
-            fwcReport().c_str(),
+            "Export JSON",
+            ok ? "Export créé dans le dossier de sauvegarde du mod : smart_v2_store_export.json" : "Impossible de créer l'export JSON.",
+            "OK"
+        )->show();
+    }
+
+    void onImport(CCObject*) {
+        bool ok = importLearningStore();
+        FLAlertLayer::create(
+            "Import JSON",
+            ok ? "Données importées depuis smart_v2_store_import.json." : "Fichier introuvable. Place ton fichier JSON sous le nom smart_v2_store_import.json dans le dossier de sauvegarde du mod.",
+            "OK"
+        )->show();
+    }
+
+    void onFWC(CCObject*) {
+        if (g_fwcRunning) {
+            g_fwcRunning = false;
+            g_autoRelease = false;
+            g_autoHoldRemaining = 0;
+            FLAlertLayer::create("FWC", "Campagne automatique arrêtée. Les mesures déjà obtenues sont conservées.", "OK")->show();
+            return;
+        }
+
+        g_pathfinderRunning = false;
+        g_fwcRunning = true;
+        // Continue la séquence depuis la frame actuelle ; les essais suivants
+        // repartiront du début au même numéro de frame.
+        g_fwcNextFrame = std::max(1, g_frame + 1);
+        g_fwcTrial = 0;
+        g_testedFrames.clear();
+        g_attempts.clear();
+        g_clickHistory.clear();
+        g_fwcWindows.clear();
+        g_bestSurvival = -1;
+        g_bestClickFrame = -1;
+        g_bestX = 0.f;
+        g_estimatedUnitsPerFrame = 3.f;
+        g_autoRestartPending = false;
+        FLAlertLayer::create(
+            "FWC automatique activé",
+            "La campagne va tester automatiquement des timings successifs, effectuer les clics et relancer le niveau après chaque mort. Ferme cette pause puis reprends le niveau. Le FWC s'arrêtera à la fin du niveau ou si tu rappuies sur FWC.",
             "OK"
         )->show();
     }
@@ -2077,49 +2467,53 @@ class $modify(AIPauseLayer,PauseLayer) {
         if (g_pathfinderRunning) {
             g_pathfinderRunning = false;
             g_pathPlan.clear();
-            FLAlertLayer::create(
-                "Pathfinder",
-                "Recherche arrêtée.",
-                "OK"
-            )->show();
+            g_autoRelease = false;
+            g_autoHoldRemaining = 0;
+            FLAlertLayer::create("Pathfinder", "Recherche arrêtée.", "OK")->show();
             return;
         }
 
+        g_fwcRunning = false;
         rebuildFWC();
+        g_pathfinderAttempt = 0;
         buildPathfinderPlan();
 
         if (g_pathPlan.empty()) {
             FLAlertLayer::create(
                 "Pathfinder",
-                "Pas assez de données FWC. Effectue d'abord plusieurs essais avec des clics, puis consulte le FWC.",
+                "Pas assez de données FWC. Lance d'abord la campagne FWC automatique et laisse-la effectuer plusieurs essais.",
                 "OK"
             )->show();
             return;
         }
 
         g_pathfinderRunning = true;
-        g_pathfinderAttempt = 0;
+        g_autoRestartPending = false;
         buildPathfinderPlan();
 
         FLAlertLayer::create(
-            "Pathfinder activé",
+            "Pathfinder automatique activé",
             fmt::format(
-                "{} clics sont programmés. Ferme la pause puis redémarre le niveau pour lancer le parcours. Après une mort, relance le niveau pour essayer le décalage suivant. Tu peux arrêter depuis le menu pause.",
-                g_pathPlan.size()
+                "Premier clic prévu à la frame {} avec un appui de {} frame(s). Les essais et redémarrages seront automatiques après chaque mort. Ferme la pause puis reprends le niveau. Tu peux arrêter depuis le menu pause.",
+                g_pathPlan.front().frame,
+                g_pathPlan.front().holdFrames
             ).c_str(),
             "OK"
         )->show();
     }
+
 };
 
 class $modify(AIGameLayer,GJBaseGameLayer) {
     void handleButton(bool down,int button,bool isPlayer1) {
-        if (down && button==1 && isPlayer1 && g_session && g_alive && !g_autoInput) {
+        if (down && button==1 && isPlayer1 && g_session && g_alive) {
             g_lastClickFrame = g_frame;
             g_clickRec = true;
             float x = this->m_player1 ? this->m_player1->getPositionX() : 0.f;
-            g_clickHistory.push_back({g_frame,x});
-            g_clickTimes.push_back(musicTime());
+            g_clickHistory.push_back({g_frame,x,g_estimatedUnitsPerFrame,
+                g_autoHoldRemaining > 0 ? g_autoHoldRemaining : 1,g_autoInput});
+            if (!g_autoInput)
+                g_clickTimes.push_back(musicTime());
         }
 
         GJBaseGameLayer::handleButton(down,button,isPlayer1);
