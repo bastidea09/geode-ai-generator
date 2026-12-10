@@ -24,6 +24,10 @@
 #include <deque>
 #include <filesystem>
 #include <numeric>
+#include <functional>
+#include <memory>
+#include <atomic>
+#include <cstdint>
 
 using namespace geode::prelude;
 
@@ -189,8 +193,12 @@ struct LearningStore {
             ng[seq] = (int64_t)c;
         }
         j["ngrams"] = ng;
-        std::ofstream f(std::filesystem::path(path()));
+        auto savePath = std::filesystem::path(path());
+        std::error_code ec;
+        std::filesystem::create_directories(savePath.parent_path(), ec);
+        std::ofstream f(savePath);
         if (f) { f << j.dump(); log::info("[Store] saved"); }
+        else { log::warn("[Store] unable to save learning data to {}", savePath.string()); }
     }
 
     void learn(const LevelFeatures& feat) {
@@ -445,10 +453,10 @@ struct LearningManager {
         searchRated(page,2,[this](std::vector<OnlineMeta>const& levels,bool ok){
             if(!ok||levels.empty()){busy=false;page=0;return;}
             int n=std::min(LEVELS_BATCH,(int)levels.size());
-            int left=n;
+            auto remaining = std::make_shared<std::atomic<int>>(n);
             for(int i=0;i<n;i++){
                 auto meta=levels[i];
-                downloadLevel(meta.id,[this,meta,&left](OnlineMeta const& dl,bool ok)mutable{
+                downloadLevel(meta.id,[this,meta,remaining](OnlineMeta const& dl,bool ok)mutable{
                     if(ok&&!dl.levelString.empty()){
                         auto feat=extractFeatures(dl.levelString,meta.id,meta.name,meta.stars,meta.songID);
                         feat.difficulty=meta.difficulty;
@@ -457,7 +465,9 @@ struct LearningManager {
                         log::info("[Learn] +{} #{} ({} objs)",meta.name,meta.id,feat.totalObjects);
                         if(learned%6==0)LearningStore::get().save();
                     }
-                    if(--left<=0)busy=false;
+                    if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        busy = false;
+                    }
                 });
             }
             page=(page+1)%25;
@@ -713,15 +723,24 @@ public:
             if (sections>=5) acts[dropAt+1] = Act::Break;
         }
 
-        // Mode sequence using learned transitions + user filter
+        // Mode sequence using learned transitions + user filter.
+        // Guarantee at least one enabled mode to avoid invalid selections.
+        auto allowedModes = cfg.modes;
+        bool anyMode = std::any_of(allowedModes.begin(), allowedModes.end(),
+                                   [](bool enabled) { return enabled; });
+        if (!anyMode) allowedModes[(int)GameMode::Cube] = true;
+
         std::vector<GameMode> seq;
         GameMode cur = GameMode::Cube;
-        // pick first allowed
-        for(int i=0;i<(int)GameMode::Count;i++)
-            if(cfg.modes[i]){cur=(GameMode)i;break;}
-        for(int i=0;i<sections;i++){
+        for (int i = 0; i < (int)GameMode::Count; ++i) {
+            if (allowedModes[i]) {
+                cur = (GameMode)i;
+                break;
+            }
+        }
+        for (int i = 0; i < sections; ++i) {
             seq.push_back(cur);
-            cur = store.sampleNextMode(cur, cfg.modes);
+            cur = store.sampleNextMode(cur, allowedModes);
         }
 
         constexpr float startX = 500.f;
@@ -1055,7 +1074,11 @@ class $modify(AIPlayLayer, PlayLayer) {
     void update(float dt) {
         PlayLayer::update(dt);
         if (!g_alive||!g_session) return;
-        ++g_frame; sampleAudio();
+        ++g_frame;
+        // API Geode doesn't expose a reliable music-position getter here;
+        // use elapsed gameplay time as a monotonic fallback for FWC/sync.
+        g_lastMusic += std::max(0.f, dt);
+        sampleAudio();
     }
     void destroyPlayer(PlayerObject* player, GameObject* obj) {
         if (player==m_player1 && g_alive && g_session) {
