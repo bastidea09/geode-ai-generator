@@ -31,6 +31,14 @@
 
 using namespace geode::prelude;
 
+// Le sprite est déclaré dans mod.json sous ressources/logo.png.
+static CCSprite* createModLogo(float scale = 0.28f) {
+    auto* sprite = CCSprite::createWithSpriteFrameName("logo.png"_spr);
+    if (!sprite) return nullptr;
+    sprite->setScale(scale);
+    return sprite;
+}
+
 // ============================================================================
 // SMART GENERATE V2 (corrigé + renforcement)
 // ============================================================================
@@ -723,6 +731,17 @@ static float musicTime() {
     int ch = eng->getMusicChannelID(0); if (ch<=0) return g_lastMusic;
     int ms = eng->getMusicTimeMS(ch); return ms>=0 ? (float)ms/1000.f : g_lastMusic;
 }
+static void recordClick(float x, bool automated, int holdFrames) {
+    if (!g_session || !g_alive) return;
+    g_lastClickFrame = g_frame;
+    g_clickRec = true;
+    if (g_clickHistory.size() >= 128) g_clickHistory.erase(g_clickHistory.begin());
+    g_clickHistory.push_back({g_frame, x, g_estimatedUnitsPerFrame, std::clamp(holdFrames, 1, 6), automated});
+    if (!automated) {
+        float t = musicTime();
+        if (std::isfinite(t)) g_clickTimes.push_back(t);
+    }
+}
 static float audioLevel() {
     auto* eng = FMODAudioEngine::sharedEngine(); if (!eng) return 0.f;
     if (!g_metering) { eng->enableMetering(); g_metering=true; }
@@ -869,6 +888,7 @@ protected:
         if (!geode::Popup::init(360.f,340.f)) return false;
         m_callback=std::move(cb); this->setTitle("SMART GENERATE V2");
         auto sz=m_mainLayer->getContentSize();
+        if (auto* logo = createModLogo(0.18f)) { logo->setPosition({sz.width - 25.f, sz.height - 27.f}); m_mainLayer->addChild(logo, 5); }
 
         auto addDivider=[this,sz](float y){ auto* l=CCLayerColor::create(ccColor4B{115,145,190,110}); l->setContentSize({sz.width-34.f,1.f}); l->setPosition({17.f,y}); m_mainLayer->addChild(l,1); };
         auto addSec=[this](const char* t, float y){ auto* l=CCLabelBMFont::create(t,"goldFont.fnt"); l->setScale(0.42f); l->setAnchorPoint({0.f,0.5f}); l->setPosition({20.f,y}); l->setColor({150,210,255}); m_mainLayer->addChild(l,2); };
@@ -1009,7 +1029,9 @@ class $modify(AIPlayLayer, PlayLayer) {
         if (!PlayLayer::init(level,dontCreateObjects)) return false;
         g_session=true; resetAnalysis();
         auto menu=CCMenu::create(); menu->setID("ai-analysis-menu"); menu->setPosition({0.f,0.f});
-        auto btn=CCMenuItemSpriteExtra::create(ButtonSprite::create("AI"), this, menu_selector(AIPlayLayer::onAnalysis));
+        auto* aiIcon = createModLogo(0.24f);
+        if (!aiIcon) aiIcon = ButtonSprite::create("AI");
+        auto btn=CCMenuItemSpriteExtra::create(aiIcon, this, menu_selector(AIPlayLayer::onAnalysis));
         auto ws=CCDirector::sharedDirector()->getWinSize(); btn->setPosition({35.f,ws.height-35.f}); menu->addChild(btn); this->addChild(menu,9999);
 
         m_fields->aiStatusLabel = CCLabelBMFont::create("SMART AI | prêt","chatFont.fnt");
@@ -1044,15 +1066,28 @@ class $modify(AIPlayLayer, PlayLayer) {
         }
         if (g_fwcRunning && g_fwcTrial>=250) { g_fwcRunning=false; g_autoRelease=false; g_autoHoldRemaining=0; log::info("[FWC] arrêt automatique : limite de 250 essais atteinte"); }
         if (g_fwcRunning && !g_clickRec && g_frame>=g_fwcNextFrame) {
-            g_autoHoldRemaining=1+(g_fwcTrial%3); g_autoInput=true; this->handleButton(true,1,true); g_autoInput=false; g_autoRelease=true; ++g_fwcTrial;
+            int hold = 1 + (g_fwcTrial % 3);
+            g_autoHoldRemaining = hold;
+            recordClick(m_player1 ? m_player1->getPositionX() : 0.f, true, hold);
+            g_autoInput = true;
+            this->handleButton(true, 1, true);
+            g_autoInput = false;
+            g_autoRelease = true;
+            ++g_fwcTrial;
         }
         if (g_pathfinderRunning) {
             if (g_pathPlan.empty()) buildPathfinderPlan();
             if (g_pathPlan.empty()) { g_pathfinderRunning=false; log::info("[Pathfinder] arrêt : toutes les frames candidates de la plage FWC ont été testées"); }
             while (g_pathfinderRunning && g_pathIndex<g_pathPlan.size() && g_pathPlan[g_pathIndex].frame<g_frame) ++g_pathIndex;
             if (g_pathfinderRunning && g_pathIndex<g_pathPlan.size() && g_frame==g_pathPlan[g_pathIndex].frame) {
-                int hold=std::clamp(g_pathPlan[g_pathIndex].holdFrames,1,6); g_autoHoldRemaining=hold;
-                g_autoInput=true; this->handleButton(true,1,true); g_autoInput=false; g_autoRelease=true; ++g_pathIndex;
+                int hold = std::clamp(g_pathPlan[g_pathIndex].holdFrames, 1, 6);
+                g_autoHoldRemaining = hold;
+                recordClick(m_player1 ? m_player1->getPositionX() : 0.f, true, hold);
+                g_autoInput = true;
+                this->handleButton(true, 1, true);
+                g_autoInput = false;
+                g_autoRelease = true;
+                ++g_pathIndex;
             }
         }
         if (m_fields->aiStatusLabel && (g_frame%6==0)) {
@@ -1068,13 +1103,31 @@ class $modify(AIPlayLayer, PlayLayer) {
         g_autoRestartPending=false; this->resetLevel();
     }
     void destroyPlayer(PlayerObject* player, GameObject* obj) {
-        const bool first = player==m_player1 && g_alive && g_session;
-        if (first) { finishAttempt(); g_alive=false; saveAttempt(g_frame, player?player->getPositionX():0.f); if (g_pathfinderRunning) ++g_pathfinderAttempt; }
-        PlayLayer::destroyPlayer(player,obj);
-        if (first && (g_fwcRunning||g_pathfinderRunning) && !g_autoRestartPending) {
-            if (g_fwcRunning) g_fwcNextFrame=30+g_fwcTrial;
-            g_targetFrame = g_fwcRunning ? g_fwcNextFrame : (!g_pathPlan.empty()?g_pathPlan.front().frame:-1);
-            g_autoRestartPending=true; this->scheduleOnce(schedule_selector(AIPlayLayer::autoRestart),0.45f);
+        const bool first = player == m_player1 && g_alive && g_session;
+        const bool hadRecordedClick = !g_clickHistory.empty();
+        if (first) {
+            finishAttempt();
+            g_alive = false;
+            saveAttempt(g_frame, player ? player->getPositionX() : 0.f);
+            if (g_pathfinderRunning) ++g_pathfinderAttempt;
+        }
+        PlayLayer::destroyPlayer(player, obj);
+        if (first && (g_fwcRunning || g_pathfinderRunning) && !g_autoRestartPending) {
+            if (g_fwcRunning) {
+                if (!hadRecordedClick) ++g_fwcTrial;
+                if (g_fwcTrial >= 250) {
+                    g_fwcRunning = false;
+                    g_targetFrame = -1;
+                    log::info("[FWC] arrêt : 250 tentatives atteintes");
+                } else {
+                    g_fwcNextFrame = 30 + g_fwcTrial;
+                }
+            }
+            if (g_fwcRunning || g_pathfinderRunning) {
+                g_targetFrame = g_fwcRunning ? g_fwcNextFrame : (!g_pathPlan.empty() ? g_pathPlan.front().frame : -1);
+                g_autoRestartPending = true;
+                this->scheduleOnce(schedule_selector(AIPlayLayer::autoRestart), 0.45f);
+            }
         }
     }
     void levelComplete() {
@@ -1091,7 +1144,8 @@ class $modify(AIPauseLayer, PauseLayer) {
         auto ws=CCDirector::sharedDirector()->getWinSize(); float cx=ws.width*0.5f, baseY=ws.height*0.23f;
         auto* panel=CCLayerColor::create(ccColor4B{18,25,42,205}); panel->setContentSize({340.f,132.f}); panel->setPosition({cx-170.f, ws.height*0.075f}); panel->setID("ai-tools-panel-background"); this->addChild(panel,-1);
         auto* menu=CCMenu::create(); menu->setID("ai-fwc-pathfinder-menu"); menu->setPosition({0.f,0.f});
-        auto* heading=CCLabelBMFont::create("SMART AI TOOLS","goldFont.fnt"); heading->setScale(0.55f); heading->setPosition({cx, panel->getPositionY()+113.f}); heading->setColor({150,215,255}); this->addChild(heading,1001);
+        if (auto* logo = createModLogo(0.22f)) { logo->setPosition({cx-137.f, panel->getPositionY()+113.f}); this->addChild(logo, 1001); }
+        auto* heading=CCLabelBMFont::create("SMART AI TOOLS","goldFont.fnt"); heading->setScale(0.55f); heading->setPosition({cx+8.f, panel->getPositionY()+113.f}); heading->setColor({150,215,255}); this->addChild(heading,1001);
         std::string status = g_fwcRunning ? fmt::format("FWC actif  |  essai {}",g_fwcTrial+1) : (g_pathfinderRunning ? fmt::format("Pathfinder actif  |  essai {}",g_pathfinderAttempt+1) : "Prêt  |  sélectionne un outil");
         auto* statusLabel=CCLabelBMFont::create(status.c_str(),"chatFont.fnt"); statusLabel->setScale(0.43f); statusLabel->setPosition({cx, panel->getPositionY()+96.f});
         statusLabel->setColor(g_fwcRunning||g_pathfinderRunning ? ccColor3B{130,255,155} : ccColor3B{190,200,220}); this->addChild(statusLabel,1001);
@@ -1118,6 +1172,8 @@ class $modify(AIPauseLayer, PauseLayer) {
         if (g_fwcRunning) { g_fwcRunning=false; g_targetFrame=-1; if (g_autoRelease) g_autoHoldRemaining=0; FLAlertLayer::create("FWC","Campagne automatique arrêtée. Les mesures déjà obtenues sont conservées.","OK")->show(); return; }
         g_pathfinderRunning=false; g_fwcRunning=true; g_fwcNextFrame=std::max(30,g_frame+1); g_targetFrame=g_fwcNextFrame;
         g_lastAttemptResult="FWC : préparation du prochain essai"; g_fwcTrial=0; g_testedFrames.clear(); g_attempts.clear(); g_clickHistory.clear(); g_fwcWindows.clear();
+        // Un clic manuel effectué avant l'ouverture de la pause ne doit pas bloquer le FWC.
+        g_clickRec=false;
         g_bestSurvival=-1; g_bestClickFrame=-1; g_bestX=0.f; g_estimatedUnitsPerFrame=3.f; g_autoRestartPending=false;
         FLAlertLayer::create("FWC automatique activé","La campagne va tester automatiquement des timings successifs, effectuer les clics et relancer le niveau après chaque mort. Ferme cette pause puis reprends le niveau. Le FWC s'arrêtera à la fin du niveau ou si tu rappuies sur FWC.","OK")->show();
     }
@@ -1132,15 +1188,11 @@ class $modify(AIPauseLayer, PauseLayer) {
 
 class $modify(AIGameLayer, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
-        if (down && button==1 && isPlayer1 && g_session && g_alive) {
-            g_lastClickFrame=g_frame; g_clickRec=true;
+        if (down && button == 1 && isPlayer1 && g_session && g_alive && !g_autoInput) {
             float x = this->m_player1 ? this->m_player1->getPositionX() : 0.f;
-            if (g_clickHistory.size()>=128) g_clickHistory.erase(g_clickHistory.begin());
-            int hold = g_autoInput ? std::clamp(g_autoHoldRemaining,1,6) : 1;
-            g_clickHistory.push_back({g_frame,x,g_estimatedUnitsPerFrame,hold,g_autoInput});
-            if (!g_autoInput) { float t=musicTime(); if (std::isfinite(t)) g_clickTimes.push_back(t); }
+            recordClick(x, false, 1);
         }
-        GJBaseGameLayer::handleButton(down,button,isPlayer1);
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
 };
 
@@ -1149,20 +1201,38 @@ class $modify(SmartEditorUI, EditorUI) {
         if (!m_editorLayer) { FLAlertLayer::create("Smart Generate V2","Impossible de lancer la génération : éditeur introuvable.","OK")->show(); return; }
         GenSettings cfg; applyGeneration(m_editorLayer,cfg);
     }
-    void openSettingsAndGenerate() { GenSettingsPopup::create([this](GenSettings cfg){ applyGeneration(m_editorLayer,cfg); })->show(); }
-    void onGenerate(CCObject*) { openSettingsAndGenerate(); }
+    void openSettingsAndGenerate(bool clearFirst = false) {
+        auto* editor = m_editorLayer;
+        if (!editor) {
+            FLAlertLayer::create("Smart Generate V2", "Éditeur introuvable.", "OK")->show();
+            return;
+        }
+        auto* popup = GenSettingsPopup::create([editor, clearFirst](GenSettings cfg) {
+            if (!editor) return;
+            if (clearFirst) {
+                if (auto* arr = editor->getAllObjects()) {
+                    std::vector<GameObject*> toRemove;
+                    for (auto* object : CCArrayExt<GameObject*>(arr)) if (object) toRemove.push_back(object);
+                    for (auto* object : toRemove) editor->removeObject(object, false);
+                }
+            }
+            applyGeneration(editor, cfg);
+        });
+        if (popup) popup->show();
+        else FLAlertLayer::create("Smart Generate V2", "Impossible d'ouvrir les paramètres.", "OK")->show();
+    }
+    void onGenerate(CCObject*) { openSettingsAndGenerate(false); }
     void onClearAndGenerate(CCObject*) {
-        createQuickPopup("Confirmation","Supprimer tous les objets puis ouvrir les paramètres de génération ?","Annuler","Continuer",
-            [this](auto,bool ok){ if (!ok) return; auto* editor=m_editorLayer; if (!editor) return;
-                if (auto* arr=editor->getAllObjects()) { std::vector<GameObject*> rm; for (auto* o:CCArrayExt<GameObject*>(arr)) if (o) rm.push_back(o); for (auto* o:rm) editor->removeObject(o,false); }
-                openSettingsAndGenerate(); });
+        createQuickPopup("Confirmation", "Supprimer les objets seulement après validation des paramètres ?", "Annuler", "Continuer",
+            [this](auto, bool ok) { if (ok) openSettingsAndGenerate(true); });
     }
     void onShowAnalysis(CCObject*) { FLAlertLayer::create("Smart Generate – Analyse",analysisReport().c_str(),"OK")->show(); }
     void onTrainSaved(CCObject*) { trainFromSavedLevels(); }
     bool init(LevelEditorLayer* editor) {
         if (!EditorUI::init(editor)) return false;
         auto* panel=CCLayerColor::create(ccColor4B{18,25,42,190}); panel->setContentSize({150.f,205.f}); panel->setPosition({12.f,22.f}); panel->setID("smart-gen-panel-background"); this->addChild(panel,-1);
-        auto* title=CCLabelBMFont::create("SMART GEN","goldFont.fnt"); title->setScale(0.48f); title->setPosition({87.f,208.f}); title->setColor({150,215,255}); this->addChild(title,101);
+        if (auto* logo = createModLogo(0.20f)) { logo->setPosition({39.f, 208.f}); this->addChild(logo, 101); }
+        auto* title=CCLabelBMFont::create("SMART GEN","goldFont.fnt"); title->setScale(0.48f); title->setPosition({103.f,208.f}); title->setColor({150,215,255}); this->addChild(title,101);
         auto* menu=CCMenu::create(); menu->setID("smart-gen-menu"); menu->setPosition({87.f,175.f});
         auto* b1=CCMenuItemSpriteExtra::create(ButtonSprite::create("Generate V2","goldFont.fnt","GJ_button_01.png",0.72f), this, menu_selector(SmartEditorUI::onGenerate)); menu->addChild(b1);
         auto* b2=CCMenuItemSpriteExtra::create(ButtonSprite::create("Clear + Gen","goldFont.fnt","GJ_button_04.png",0.68f), this, menu_selector(SmartEditorUI::onClearAndGenerate)); b2->setPosition({0.f,-40.f}); menu->addChild(b2);
@@ -1181,7 +1251,9 @@ class $modify(SmartCreatorLayer, CreatorLayer) {
         auto ws=CCDirector::sharedDirector()->getWinSize();
         auto* menu=CCMenu::create(); menu->setPosition({0,0}); menu->setID("smart-create-menu");
         auto* btn=CCMenuItemSpriteExtra::create(ButtonSprite::create("Smart Gen","goldFont.fnt","GJ_button_03.png",0.85f), this, menu_selector(SmartCreatorLayer::onSmartGen));
-        btn->setPosition({ws.width-75.f, ws.height-40.f}); menu->addChild(btn); this->addChild(menu,100); return true;
+        btn->setPosition({ws.width-75.f, ws.height-40.f}); menu->addChild(btn);
+        if (auto* logo = createModLogo(0.20f)) { logo->setPosition({ws.width-145.f, ws.height-40.f}); menu->addChild(logo); }
+        this->addChild(menu,100); return true;
     }
     void onSmartGen(CCObject* sender) { g_autoGenerateOnNextEditor=true; CreatorLayer::onMyLevels(sender); }
 };
