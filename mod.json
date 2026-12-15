@@ -7,12 +7,12 @@
   },
   "id": "you.gd-ai-generator",
   "name": "GD AI Generator",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "developer": "You",
   "description": "Générateur de niveaux Geometry Dash avec apprentissage automatique.",
   "resources": {
     "sprites": [
-      "resources/logo.png"
+      "ressources/logo.png"
     ]
   },
   "settings": {
