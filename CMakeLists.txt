@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-project(GD_AI_Generator VERSION 1.1.0)
+project(GD_AI_Generator VERSION 1.2.1)
 
 file(GLOB_RECURSE SOURCES src/*.cpp)
 
